@@ -159,3 +159,32 @@ test('an order for an asset missing on the next step is rejected, not carried fo
   assert.deepEqual(decisions[33 * 3 + 1], { action: 'hold' });
   assert.deepEqual(decisions.at(-1), { action: 'buy', pct: 50 }, 'the unfilled order is retried from a flat ledger');
 });
+
+test('missing candles at the start of the final window do not shift the late-entry cutoff', () => {
+  const finalStart = Date.UTC(2026, 11, 11, 12, 15);
+  const lines = [];
+  // Steps 0 and 1 are absent. The first observed candle is actual phase step 2.
+  for (let step = 2; step <= 279; step += 1) {
+    lines.push({
+      asset: 'RAY',
+      t: finalStart + step * STEP,
+      open: '100000000000',
+      high: '100000000000',
+      low: '100000000000',
+      close: '100000000000',
+      volume: '0',
+    });
+  }
+  // This candle creates a valid two-horizon signal, but it is already step 280.
+  lines.push({
+    asset: 'RAY',
+    t: finalStart + 280 * STEP,
+    open: '102000000000',
+    high: '102000000000',
+    low: '102000000000',
+    close: '102000000000',
+    volume: '0',
+  });
+  const decisions = runBot(lines);
+  assert.deepEqual(decisions.at(-1), { action: 'hold' }, 'late-entry cutoff is tied to the phase start, not first observed candle');
+});
