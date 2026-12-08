@@ -8,7 +8,7 @@ The signal parameters are retained from the previous strategy: enter on a long-h
 
 ## Protocol and state machine
 
-Input is one JSON line per candle. The line contains the asset, close timestamp in milliseconds, and integer-string open/high/low/close prices. Input asset order is ETH, SOL, RAY; a missing candle produces no line. Each line receives exactly one JSON decision.
+Input is one JSON line per candle. The line contains the asset, close timestamp in milliseconds, and integer-string open/high/low/close prices. Input asset order is ETH, SOL, RAY; a missing candle produces no line. Each line receives exactly one JSON decision. The phase step is calculated from the published practice or final window start timestamp, rather than the first observed line, so a missing candle at the beginning cannot shift the step-280 entry cutoff or the cooldown clock.
 
 The bot keeps a separate rolling close history for each asset, but only one global position and one global pending order:
 
@@ -76,6 +76,6 @@ When it fires, `halted` becomes permanent. If a position is open, the bot submit
 
 ## Verification status
 
-The repository's offline tests exercise malformed-price handling, a pending RAY order that must wait through the ETH/SOL lines, a global drawdown liquidation, and byte-identical repeated runs. They pass under Node.js 22.16.
+The repository's offline tests exercise malformed-price handling, a pending RAY order that must wait through the ETH/SOL lines, missing-next-step candle rejection, a global drawdown liquidation, start-of-window missing candles, and byte-identical repeated runs. They pass under Node.js 22.16.
 
 The previously published practice score (1.052730 BTC) was produced by the earlier implementation that allowed multiple simultaneous positions. It is not evidence for this serialized implementation. The current score is intentionally marked unverified until the official make.fun kit, practice dataset and grader are run against this exact revision. No top-10 result is claimed without that replay.
