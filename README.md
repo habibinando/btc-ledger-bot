@@ -4,41 +4,35 @@
 [![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/habibinando/btc-ledger-bot/rank.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 [![reward](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/habibinando/btc-ledger-bot/reward.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 
-A deterministic trading bot for the make.fun **BTC Ledger** bounty
-(`u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4`): it starts with
-1 BTC of paper money and trades ETH, SOL and RAY against BTC on 15-minute
-candles, judged on the BTC it keeps and how shallow its worst drawdown
-stays — score = final BTC × (1 − worst drawdown).
+A deterministic paper-trading bot for make.fun's BTC Ledger bounty. The actual grading market contains **ETH, SOL and RAY quoted in BTC**; BTC is the cash balance, not a fourth input asset.
 
-## Strategy
+## Strategy and execution model
 
-Two-horizon trend following with a drawdown guard. It buys an asset only
-when the close is up more than 1.50% over the last 32 candles (8 hours)
-**and** up more than 0.75% over the last 8 candles (2 hours), sized at 50%
-of total holdings per entry. It sells everything when the short horizon
-falls more than 2.50% or the long horizon stops rising, and liquidates all
-positions if total holdings fall 4.00% below their running peak. All prices
-are `BigInt` in pBTC — no float ever touches a price — and the bot is fully
-deterministic: no randomness, no clock, no network, no file reads. See
-[STRATEGY.md](STRATEGY.md) for the full write-up and backtest numbers.
+The bot uses two-horizon trend following, but deliberately holds **at most one asset position and one pending order globally**. The harness requires a response after every individual asset line, while fills for all assets occur before the first line of the next step. A multi-asset bot cannot know every fill open when it must answer that first line. Serial execution avoids that information gap: while an order is pending, the bot holds on every line until the ordered asset's next-step open is visible. This keeps the bot's local cash, position quantity and equity synchronized with the engine.
 
-Practice window (1–4 Dec 2026): score **1.052730 BTC** (final 1.075246 BTC,
-worst drawdown 2.094%, 8 trades) vs 1.000000 for hold and 0.620892 for the
-momentum baseline.
+Entry: close is up more than 1.50% over 32 candles and more than 0.75% over 8 candles. The bot spends 50% of equity. Exit: close is down more than 2.50% over 8 candles or is no higher than the close 32 candles earlier. A 4.00% global drawdown trips a permanent halt and liquidates the single open position. It does not open a new position at or after step 280. See [STRATEGY.md](STRATEGY.md) for the exact accounting and state transitions.
 
 ## Run
 
+Requires Node.js 22.16 or newer. No external package dependencies are used.
+
 ```sh
-node main.ts
+npm start
+npm test
 ```
 
-`main.ts` is a single file with no imports or dependencies (Node 22
-erasable TypeScript). It reads one JSON candle per line on stdin and writes
-exactly one JSON decision per line on stdout, in lockstep, until stdin
-closes:
+The bot reads one JSON candle per line from stdin and writes exactly one decision per line to stdout, in lockstep, until stdin closes:
 
-- in: `{"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}`
-- out: `{"action":"hold"}` or `{"action":"buy","pct":N}` or `{"action":"sell","pct":N}`
+- Input: `{"asset":"ETH","t":<close_ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}`
+- Output: `{"action":"hold"}`, `{"action":"buy","pct":50}`, or `{"action":"sell","pct":100}`
+
+All prices and quantities are exact `BigInt` values in pBTC / 10^-12 asset units. The process does not use network access, randomness, the wall clock or external data files.
+
+## Tests and score status
+
+`npm test` runs offline synthetic protocol tests for invalid price handling, serialized fills, global drawdown liquidation and byte-identical output across repeated runs. These are not a substitute for the official make.fun kit grader.
+
+The 1.052730 BTC practice score previously reported by this repository belongs to the earlier multi-position implementation. It is **not** a verified score for the serialized implementation in this revision and must not be used to estimate its leaderboard rank. No new practice score is claimed until the official kit and dataset have been replayed.
 
 ## License
 
