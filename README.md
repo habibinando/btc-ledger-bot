@@ -32,7 +32,7 @@ All prices and quantities are exact `BigInt` values in pBTC / 10^-12 asset units
 
 ## Tests and score status
 
-`npm test` runs offline protocol tests for invalid prices, concurrent entries with a previous-step fill barrier, missing-next-step candle rejection, global drawdown liquidation, phase-anchored late-entry gating and byte-identical repeated output. These synthetic tests are not a substitute for the official make.fun kit grader.
+`npm test` runs offline protocol tests for invalid prices, concurrent entries with a previous-step fill barrier, missing-next-step candle rejection, global drawdown liquidation, phase-anchored late-entry gating, and byte-identical repeated output. It also runs a 288-step deterministic synthetic replay against an independent ledger simulator, checking that no trade is rejected for insufficient reserved cash, a missing position, or zero size. These synthetic tests are not a substitute for the official make.fun kit grader.
 
 The 1.052730 BTC practice score previously reported by this repository belongs to the earlier implementation. It is **not** a verified score for this corrected ledger implementation and must not be used to estimate its leaderboard rank. No new practice score or top-10 result is claimed until the official kit and dataset have been replayed.
 
