@@ -98,6 +98,6 @@ Step count is calculated from those timestamps, not the first observed line. Thi
 
 ## Verification status
 
-The offline test suite covers invalid price handling, two concurrent buys and the prior-step fill barrier, global drawdown liquidation across positions, rejection of an order whose asset misses the next step, phase-anchored late-entry gating when initial candles are absent, and byte-identical output across repeated runs. These tests verify the bot's own protocol state machine, not the make.fun engine itself.
+The offline test suite covers invalid price handling, two concurrent buys and the prior-step fill barrier, global drawdown liquidation across positions, rejection of an order whose asset misses the next step, phase-anchored late-entry gating when initial candles are absent, and byte-identical output across repeated runs. A separate 288-step synthetic test feeds decisions into an independent reference ledger implementing the published fill, fee, reservation, and forced-final-sale rules; it checks that the bot does not submit trades rejected for insufficient reserved cash, missing positions, or zero size. This local simulator is a validation aid, not the official make.fun grader or dataset.
 
 The previously published 1.052730 BTC practice score was produced by an earlier implementation. It is not evidence for this corrected ledger. No current practice score or top-10 claim is made until this exact revision has been replayed with the official make.fun kit and dataset.
