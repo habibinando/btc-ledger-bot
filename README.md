@@ -8,9 +8,11 @@ A deterministic paper-trading bot for make.fun's BTC Ledger bounty. The actual g
 
 ## Strategy and execution model
 
-The bot uses two-horizon trend following, but deliberately holds **at most one asset position and one pending order globally**. The harness requires a response after every individual asset line, while fills for all assets occur before the first line of the next step. A multi-asset bot cannot know every fill open when it must answer that first line. Serial execution avoids that information gap: while an order is pending, the bot holds on every line until the ordered asset's next-step open is visible. This keeps the bot's local cash, position quantity and equity synchronized with the engine.
+The bot uses two-horizon trend following. It buys an asset only when its close is up more than 1.50% over 32 candles and more than 0.75% over 8 candles. Each entry spends 50% of total holdings. It sells an asset when its close is down more than 2.50% over 8 candles or no higher than its close 32 candles earlier. A 4.00% portfolio drawdown triggers a permanent global stop; all held assets are liquidated when their lines next arrive. New entries stop at step 280.
 
-Entry: close is up more than 1.50% over 32 candles and more than 0.75% over 8 candles. The bot spends 50% of equity. Exit: close is down more than 2.50% over 8 candles or is no higher than the close 32 candles earlier. A 4.00% global drawdown trips a permanent halt and liquidates the single open position. It does not open a new position at or after step 280. See [STRATEGY.md](STRATEGY.md) for the exact accounting and state transitions.
+The ledger supports **simultaneous positions and one pending order per asset**. The important correction is a fill barrier: the feed is lockstep, while all previous-step orders fill before the first line of the new step. The bot settles each order only when that asset's next-step open is visible. Until every previous-step order has filled or been rejected, it returns `hold` on the earlier lines. This keeps cash, quantities, pending-buy reservations and marked equity synchronized with the engine without giving up multi-asset exposure.
+
+The drawdown high-water mark is updated at completed step boundaries, not between individual asset lines. The bot finalizes the prior step when the next timestamp begins, before mirroring the new step's fills. This matches the scorer's step-close equity curve. See [STRATEGY.md](STRATEGY.md) for the exact state machine and integer arithmetic.
 
 ## Run
 
@@ -30,9 +32,9 @@ All prices and quantities are exact `BigInt` values in pBTC / 10^-12 asset units
 
 ## Tests and score status
 
-`npm test` runs offline synthetic protocol tests for invalid price handling, serialized fills, global drawdown liquidation and byte-identical output across repeated runs. These are not a substitute for the official make.fun kit grader.
+`npm test` runs offline protocol tests for invalid prices, concurrent entries with a previous-step fill barrier, missing-next-step candle rejection, global drawdown liquidation, phase-anchored late-entry gating and byte-identical repeated output. These synthetic tests are not a substitute for the official make.fun kit grader.
 
-The 1.052730 BTC practice score previously reported by this repository belongs to the earlier multi-position implementation. It is **not** a verified score for the serialized implementation in this revision and must not be used to estimate its leaderboard rank. No new practice score is claimed until the official kit and dataset have been replayed.
+The 1.052730 BTC practice score previously reported by this repository belongs to the earlier implementation. It is **not** a verified score for this corrected ledger implementation and must not be used to estimate its leaderboard rank. No new practice score or top-10 result is claimed until the official kit and dataset have been replayed.
 
 ## License
 
