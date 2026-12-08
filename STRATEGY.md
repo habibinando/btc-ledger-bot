@@ -1,94 +1,81 @@
 # STRATEGY.md — BTC Ledger bot
 
-## The idea in one paragraph
+## Summary
 
-This bot is a **two-horizon trend follower** on ETH, SOL and RAY quoted in BTC.
-It only buys an asset when the trend is up on two horizons at once — up more
-than 1.50% over the last 32 candles (8 hours) **and** up more than 0.75% over
-the last 8 candles (2 hours) — and it only sells when the trend is clearly
-dead: the short horizon falls more than 2.50% or the long horizon stops rising.
-It sizes each entry at 50% of total holdings, holds at most one position per
-asset, and carries an equity drawdown guard that liquidates everything if
-total holdings fall 4.00% below their running peak. The score is final BTC
-times (1 − worst drawdown), so the guard and the slow exits matter as much as
-the entries: a bot that chases every 15-minute wiggle pays the 0.3% fee on
-every round trip and bleeds out, which is exactly what the baseline momentum
-bot does (440 trades, score 0.621 on the practice window).
+This bot trades ETH, SOL and RAY quoted in BTC using a two-horizon trend signal. Its most important execution constraint is that it holds **at most one position and one pending order globally**. This is intentional: the harness sends one asset candle at a time and requires an answer before sending the next line, but all orders from the previous step fill before the first line of the new step. If orders can be pending for several assets, the bot cannot observe every fill open before it must calculate equity for the first asset line. Serializing the portfolio removes that unsynchronizable cross-asset state.
 
-## How it decides, one candle line at a time
+The signal parameters are retained from the previous strategy: enter on a long-horizon rise greater than 1.50% over 32 candles and a short-horizon rise greater than 0.75% over 8 candles; exit on a short-horizon fall greater than 2.50% over 8 candles or when the long-horizon close is no higher than its 32-candle reference. Entries spend 50% of equity. Exits request 100% of equity-derived position size. A 4.00% equity drawdown triggers a permanent global stop and liquidation. No new entry is opened at or after step 280.
 
-Input per line: one closed 15-minute candle, prices as integer strings in
-pBTC per unit. Output per line: exactly one of `{"action":"hold"}`,
-`{"action":"buy","pct":N}`, `{"action":"sell","pct":N}`.
+## Protocol and state machine
 
-- **Buy** (only when not holding the asset, not cooling down, before step
-  280): long return over 32 candles > +1.50% **and** short return over 8
-  candles > +0.75%. Spend is 50% of total holdings E (BTC balance + all
-  positions at latest close). A buy fills at the asset's next candle open.
-- **Sell** (only when holding): short return over 8 candles < −2.50%, or
-  long return over 32 candles ≤ 0%, or the drawdown guard fires. Always
-  `sell 100` — a partial exit leaves a stub that keeps bleeding fees on the
-  next flip.
-- **Drawdown guard**: the bot tracks its own BTC balance, quantities and
-  pending orders exactly the way the ledger fills them (fill at next open,
-  0.3% fee), so it knows its total holdings E and its running peak. If E
-  falls 4.00% below peak, it sells every position at once and then stays out
-  of that asset for 48 candles, so the guard cannot whipsaw it in and out.
-  (A tight guard was tested at 1.50% and was a disaster — 68 trades, score
-  0.932 — because normal pullbacks kept tripping it and the bot re-entered
-  immediately. The loose 4.00% guard never fired on the practice window; it
-  is insurance for the unseen final window, not a profit lever.)
-- **Cooldown**: after any sell, the asset cannot be re-bought for 8 candles.
-- **Late entries**: no new buys at or after step 280 — a late buy fills once
-  and is force-sold at the final close, paying the round-trip fee for a
-  single candle of exposure.
+Input is one JSON line per candle. The line contains the asset, close timestamp in milliseconds, and integer-string open/high/low/close prices. Input asset order is ETH, SOL, RAY; a missing candle produces no line. Each line receives exactly one JSON decision.
 
-## Exactness
+The bot keeps a separate rolling close history for each asset, but only one global position and one global pending order:
 
-All prices are `BigInt` in pBTC; no float ever touches a price. A return is
-tested by cross-multiplication (`close_now * 10000` against
-`close_then * (10000 + bps)`), so no division and no rounding decide
-anything. The bot is fully deterministic: no randomness, no clock, no
-network, no file reads. Two runs over the same candles give byte-identical
-answers (verified on the practice window).
+- `btc`: cash balance in pBTC.
+- `positionAsset`, `positionQty`: the one open asset position and its quantity in 10^-12 units.
+- `pending`: the one buy or sell waiting for the next-step open of its own asset.
+- Per-asset `closes`, `latestClose`, `coolUntil`: signal history, valuation mark and post-liquidation cooldown.
+- `peakE`, `halted`: global equity high-water mark and drawdown stop state.
 
-## Parameters (chosen by backtest, not fitted to one wiggle)
+When an order is issued at timestamp `t`, every subsequent asset line is answered with `hold` until the pending asset's candle at `t + 15 minutes` arrives. If that asset has no candle at the next step, the engine rejects the order; the bot clears the pending order when it sees a later timestamp and does not change its ledger. It does not carry the order forward. If the pending asset is RAY, for example, the ETH and SOL lines at the fill step are held while the bot waits for RAY's open.
 
-| Parameter | Value | Meaning |
-| --- | --- | --- |
-| LONG_K | 32 candles | Long horizon (8 h) |
-| SHORT_K | 8 candles | Short horizon (2 h) |
-| ENTRY_BPS | 150 | Long-horizon rise to enter (+1.50%) |
-| SHORT_MIN_BPS | 75 | Short-horizon rise to confirm (+0.75%) |
-| EXIT_BPS | 250 | Short-horizon fall to exit (−2.50%) |
-| BUY_PCT | 50 | % of total holdings per entry |
-| DD_BPS | 400 | Equity drawdown guard (−4.00% from peak) |
-| COOLDOWN | 8 candles | Wait after a sell before re-buying |
-| LATE_STEP | 280 | No new buys at/after this step |
+This waiting behavior is essential. It prevents the bot from making an equity calculation using BTC or position quantities that the engine has already changed at a fill price the bot has not received yet. Because no other order can be outstanding, the ledger can be settled exactly at the pending asset's line.
 
-Tuning was a small grid (long horizon 16/24/32 × entry 100–300 bps, then
-size 25–50%, exit 100–250 bps, guard 150–400 bps), and the final values sit
-on a plateau: neighbouring settings score 1.03–1.05, not a single sharp
-peak, which is what you want when the final window (11–14 Dec) is unseen.
-In flat sub-windows (first 96 / 192 steps of practice) the bot scores
-0.986 / 0.983 — it loses ~1.5% to a couple of false entries in chop, the
-price of being ready for a real trend.
+## Exact accounting
 
-## Practice-window backtest (1–4 Dec 2026, exact integer ledger replica)
+All amounts are integers:
 
-| Bot | Score (pBTC) | Final BTC | Worst drawdown | Trades |
-| --- | --- | --- | --- | --- |
-| **This bot** | **1,052,729,848,234** | 1.075246 | 2.094% | 8 |
-| Hold baseline | 1,000,000,000,000 | 1.000000 | 0.000% | 0 (no prize) |
-| Momentum baseline | 620,892,344,722 | 0.787967 | 21.203% | 440 |
+- Initial cash: `1,000,000,000,000` pBTC.
+- Price: integer pBTC per whole asset unit.
+- Quantity: integer 10^-12 asset units.
+- `value(q, p) = floor(q * p / 10^12)`.
+- `afterFee(x) = floor(x * 9970 / 10000)`.
+- Equity `E` is BTC cash plus the active position at its latest close. With no active position, `E` is just BTC cash.
 
-Runner-up variants: BUY 40% / EXIT 250 / ENTRY 100 → 1.0420; BUY 50% /
-EXIT 250 / ENTRY 125 → 1.0468; BUY 50% / EXIT 250 / ENTRY 150 with 28
-candles → 1.0479. The chosen variant (1.0527) leads a tight plateau.
+For a buy, the bot records `floor(E * 50 / 100)` as the pending BTC spend. At the ordered asset's next-step open, it calculates `floor(afterFee(spend) * 10^12 / open)`. Cash is reduced only when the resulting quantity is nonzero, matching the engine's rejected-zero-quantity behavior.
 
-## What it does not do
+For a sell, the bot calculates the exact `pct=100` requested quantity at decision time: `floor(E * 10^12 / latestClose)`, capped at the actual position quantity. At the next-step open, it adds `afterFee(value(quantitySold, open))` to cash and subtracts the sold quantity. If integer flooring leaves a residual, the position remains active and the strategy can issue another sell when its exit condition still holds.
 
-No leverage, no shorting, no volume (always "0" in the feed), no use of
-high/low beyond the close, no look-ahead: every decision uses only candles
-already closed. It never trades BTC itself — BTC is the cash it holds
-between positions.
+Only the active position's latest close changes portfolio equity. On lines for other assets, the held asset remains marked at its most recent close, which is the engine's as-of-line valuation. The high-water mark is updated from this same equity value.
+
+## Entry and exit rules
+
+For each asset, the bot retains up to 33 closes. A buy is considered only when the bot is flat, no order is pending, the asset is past its cooldown, the global drawdown stop has not fired, and `step < 280`.
+
+Let `C` be the current close, `L` the close 32 candles earlier, and `S` the close 8 candles earlier. Entry requires both:
+
+- `C * 10000 > L * 10150` (+1.50% over 32 candles).
+- `C * 10000 > S * 10075` (+0.75% over 8 candles).
+
+The first asset in stream order that satisfies the entry condition may be selected while the bot is flat. Once it creates an order, all other asset lines are held until that order is resolved. Once a position is open, signals from other assets are ignored until it is closed.
+
+A position is sold when either:
+
+- `C * 10000 < S * 9750` (more than 2.50% below the close 8 candles earlier), or
+- `C <= L` (the 32-candle trend is flat or down), or
+- the global drawdown stop has fired.
+
+A full sale starts an 8-complete-step cooldown for that asset after the actual fill step, not from the order-decision step. The fill step is step 0; the next eight steps are blocked, and re-entry can first be considered on fill step + 9. An order that does not fill does not start a cooldown.
+
+## Global drawdown guard
+
+The guard compares current equity `E` with the highest equity seen so far `peakE`. It fires when:
+
+`E * 10000 < peakE * 9600`.
+
+When it fires, `halted` becomes permanent. If a position is open, the bot submits a full liquidation order; after the fill, no asset may be bought again. If the bot is already flat, it simply stops entering. This is a global stop, not a per-asset cooldown, so switching assets cannot bypass it.
+
+## Determinism and failure handling
+
+- All price, quantity, fee, equity and signal calculations use `BigInt`; no floating-point arithmetic affects a decision.
+- Invalid JSON, unknown assets, non-positive or malformed prices, duplicate/out-of-order timestamps and impossible local states fail closed to `hold`.
+- The decision loop has a final exception guard so one malformed line does not terminate the process.
+- The bot reads only stdin and writes one compact JSON decision per line to stdout. It writes no logs to stderr.
+- There is no random seed, network access, wall-clock dependency or filesystem access at runtime.
+
+## Verification status
+
+The repository's offline tests exercise malformed-price handling, a pending RAY order that must wait through the ETH/SOL lines, a global drawdown liquidation, and byte-identical repeated runs. They pass under Node.js 22.16.
+
+The previously published practice score (1.052730 BTC) was produced by the earlier implementation that allowed multiple simultaneous positions. It is not evidence for this serialized implementation. The current score is intentionally marked unverified until the official make.fun kit, practice dataset and grader are run against this exact revision. No top-10 result is claimed without that replay.
