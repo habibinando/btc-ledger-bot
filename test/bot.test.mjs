@@ -20,7 +20,7 @@ function runBot(lines) {
   assert.equal(result.status, 0, 'bot exited ' + result.status + ': ' + result.stderr);
   assert.equal(result.stderr, '', 'bot must not write diagnostics to stderr');
   const output = result.stdout.trimEnd().split('\n');
-  assert.equal(output.length, lines.length, 'one output decision per valid or invalid input line');
+  assert.equal(output.length, lines.length, 'one output decision per input line');
   return output.map((line) => JSON.parse(line));
 }
 
@@ -41,6 +41,10 @@ function trendPrice(step) {
   return step <= 24 ? base : base + BigInt(step - 24) * 300_000_000n;
 }
 
+function lineIndex(step, assetRank) {
+  return step * 3 + assetRank;
+}
+
 test('rejects zero or malformed prices without crashing or corrupting later input', () => {
   const lines = [
     { asset: 'ETH', t: START_T, open: '0', close: '100', volume: '0' },
@@ -55,109 +59,78 @@ test('rejects zero or malformed prices without crashing or corrupting later inpu
   ]);
 });
 
-test('serializes orders across assets and waits for the pending asset open', () => {
+test('allows concurrent entries but waits for every previous-step fill before acting', () => {
+  const lines = [];
+  for (let step = 0; step <= 32; step += 1) {
+    lines.push(candle('ETH', step, trendPrice(step)));
+    lines.push(candle('SOL', step, trendPrice(step)));
+    lines.push(candle('RAY', step, 100_000_000_000n));
+  }
+  // Both ETH and SOL qualify on step 32. Each may reserve half of the BTC balance.
+  // ETH gaps down at the next open/close. Its exit signal must not be evaluated
+  // until the still-pending SOL order has also reached (or missed) its next open.
+  lines.push(candle('ETH', 33, 90_000_000_000n, trendPrice(33)));
+  lines.push(candle('SOL', 33, trendPrice(33)));
+  lines.push(candle('RAY', 33, 100_000_000_000n));
+  // The step-33 close is now below the global drawdown threshold. At step 34 the
+  // global stop must liquidate both positions, even though SOL's own trend is up.
+  lines.push(candle('ETH', 34, 90_000_000_000n));
+  lines.push(candle('SOL', 34, trendPrice(34)));
+  lines.push(candle('RAY', 34, 100_000_000_000n));
+  // Fill the sells, then provide strong RAY signals; a permanent global halt forbids buys.
+  for (let step = 35; step <= 70; step += 1) {
+    lines.push(candle('ETH', step, 90_000_000_000n));
+    lines.push(candle('SOL', step, trendPrice(step)));
+    lines.push(candle('RAY', step, trendPrice(step)));
+  }
+
+  const decisions = runBot(lines);
+  assert.deepEqual(decisions[lineIndex(32, 0)], { action: 'buy', pct: 50 });
+  assert.deepEqual(decisions[lineIndex(32, 1)], { action: 'buy', pct: 50 });
+  assert.deepEqual(decisions[lineIndex(32, 2)], { action: 'hold' }, 'the cash balance is fully reserved');
+  assert.deepEqual(decisions[lineIndex(33, 0)], { action: 'hold' }, 'ETH cannot act while the prior SOL fill is unknown');
+  assert.deepEqual(decisions[lineIndex(33, 1)], { action: 'hold' }, 'SOL fill is settled before any new action');
+  assert.deepEqual(decisions[lineIndex(34, 0)], { action: 'sell', pct: 100 });
+  assert.deepEqual(decisions[lineIndex(34, 1)], { action: 'sell', pct: 100 }, 'global stop sells the second asset too');
+  assert.equal(
+    decisions.slice(lineIndex(35, 0)).some((decision) => decision.action === 'buy'),
+    false,
+    'no asset may reopen after the global drawdown stop',
+  );
+});
+
+test('settles fills at the matching asset open and does not carry an order past a missing candle', () => {
   const lines = [];
   for (let step = 0; step <= 32; step += 1) {
     lines.push(candle('ETH', step, 100_000_000_000n));
     lines.push(candle('SOL', step, 100_000_000_000n));
     lines.push(candle('RAY', step, trendPrice(step)));
   }
-  // RAY's signal arrives last at step 32 and is the only entry order.
+  // RAY buys on step 32, but has no candle at the immediate next step.
   lines.push(candle('ETH', 33, 100_000_000_000n));
   lines.push(candle('SOL', 33, 100_000_000_000n));
-  lines.push(candle('RAY', 33, trendPrice(33)));
-  // The position is RAY-only. Later ETH/SOL lines must never create a second order.
+  // At step 34, the stale RAY order is rejected before a new signal is considered.
   lines.push(candle('ETH', 34, 100_000_000_000n));
   lines.push(candle('SOL', 34, 100_000_000_000n));
   lines.push(candle('RAY', 34, trendPrice(34)));
 
   const decisions = runBot(lines);
-  const buys = decisions
-    .map((decision, index) => ({ decision, index }))
-    .filter(({ decision }) => decision.action === 'buy');
-  assert.equal(buys.length, 1, 'only one global entry can be outstanding');
-  assert.equal(buys[0].index, 32 * 3 + 2, 'entry is on the RAY signal line');
-  assert.deepEqual(decisions.slice(33 * 3, 33 * 3 + 2), [
-    { action: 'hold' },
-    { action: 'hold' },
-  ], 'earlier asset lines wait until the RAY open is visible');
-  assert.deepEqual(decisions[33 * 3 + 2], { action: 'hold' }, 'RAY fill settles without another entry');
-  assert.deepEqual(decisions.slice(34 * 3), [
-    { action: 'hold' },
-    { action: 'hold' },
-    { action: 'hold' },
-  ], 'no concurrent positions are opened');
-});
-
-test('drawdown guard liquidates globally and permanently blocks re-entry', () => {
-  const lines = [];
-  for (let step = 0; step <= 33; step += 1) {
-    lines.push(candle('ETH', step, 100_000_000_000n));
-    lines.push(candle('SOL', step, 100_000_000_000n));
-    lines.push(candle('RAY', step, trendPrice(step)));
-  }
-  // A sharp close decline after entry breaches the 4% equity drawdown threshold.
-  lines.push(candle('ETH', 34, 100_000_000_000n));
-  lines.push(candle('SOL', 34, 100_000_000_000n));
-  lines.push(candle('RAY', 34, 90_000_000_000n));
-  // The next step settles the sell at the RAY open, after ETH/SOL lines are held.
-  lines.push(candle('ETH', 35, 100_000_000_000n));
-  lines.push(candle('SOL', 35, 100_000_000_000n));
-  lines.push(candle('RAY', 35, 90_000_000_000n));
-  // Future strong RAY trend signals must not restart the bot after the global stop.
-  for (let step = 36; step <= 70; step += 1) {
-    lines.push(candle('ETH', step, 100_000_000_000n));
-    lines.push(candle('SOL', step, 100_000_000_000n));
-    lines.push(candle('RAY', step, 110_000_000_000n + BigInt(step - 70) * 100_000_000n));
-  }
-
-  const decisions = runBot(lines);
-  const sellIndices = decisions
-    .map((decision, index) => ({ decision, index }))
-    .filter(({ decision }) => decision.action === 'sell')
-    .map(({ index }) => index);
-  assert.equal(sellIndices.length, 1, 'drawdown causes exactly one liquidation order');
-  assert.equal(sellIndices[0], 34 * 3 + 2, 'liquidation is decided on the held RAY close');
-  const finalStepStart = 36 * 3;
-  assert.equal(
-    decisions.slice(finalStepStart).some((decision) => decision.action === 'buy'),
-    false,
-    'no buy is allowed after a global drawdown stop',
-  );
+  assert.deepEqual(decisions[lineIndex(32, 2)], { action: 'buy', pct: 50 });
+  assert.deepEqual(decisions[lineIndex(33, 0)], { action: 'hold' });
+  assert.deepEqual(decisions[lineIndex(33, 1)], { action: 'hold' });
+  assert.deepEqual(decisions.at(-1), { action: 'buy', pct: 50 }, 'rejected order is cleared and a new buy can be sent');
 });
 
 test('same input produces byte-identical action logs', () => {
   const lines = [];
-  for (let step = 0; step <= 35; step += 1) {
-    lines.push(candle('ETH', step, 100_000_000_000n));
-    lines.push(candle('SOL', step, 100_000_000_000n));
-    lines.push(candle('RAY', step, trendPrice(step)));
+  for (let step = 0; step <= 40; step += 1) {
+    lines.push(candle('ETH', step, trendPrice(step)));
+    lines.push(candle('SOL', step, trendPrice(step)));
+    lines.push(candle('RAY', step, 100_000_000_000n));
   }
   const first = runBot(lines);
   const second = runBot(lines);
   assert.equal(JSON.stringify(first), JSON.stringify(second));
-});
-
-test('an order for an asset missing on the next step is rejected, not carried forward', () => {
-  const lines = [];
-  for (let step = 0; step <= 32; step += 1) {
-    lines.push(candle('ETH', step, 100_000_000_000n));
-    lines.push(candle('SOL', step, 100_000_000_000n));
-    lines.push(candle('RAY', step, trendPrice(step)));
-  }
-  // RAY buy is pending. RAY has no candle in the immediate next step, so no fill.
-  lines.push(candle('ETH', 33, 100_000_000_000n));
-  lines.push(candle('SOL', 33, 100_000_000_000n));
-  // At step 34 the stale order must be cleared before RAY is considered again.
-  lines.push(candle('ETH', 34, 100_000_000_000n));
-  lines.push(candle('SOL', 34, 100_000_000_000n));
-  lines.push(candle('RAY', 34, trendPrice(34)));
-
-  const decisions = runBot(lines);
-  assert.deepEqual(decisions[32 * 3 + 2], { action: 'buy', pct: 50 });
-  assert.deepEqual(decisions[33 * 3], { action: 'hold' });
-  assert.deepEqual(decisions[33 * 3 + 1], { action: 'hold' });
-  assert.deepEqual(decisions.at(-1), { action: 'buy', pct: 50 }, 'the unfilled order is retried from a flat ledger');
 });
 
 test('missing candles at the start of the final window do not shift the late-entry cutoff', () => {
@@ -175,7 +148,7 @@ test('missing candles at the start of the final window do not shift the late-ent
       volume: '0',
     });
   }
-  // This candle creates a valid two-horizon signal, but it is already step 280.
+  // This creates a valid trend signal, but the published phase step is already 280.
   lines.push({
     asset: 'RAY',
     t: finalStart + 280 * STEP,
@@ -186,5 +159,5 @@ test('missing candles at the start of the final window do not shift the late-ent
     volume: '0',
   });
   const decisions = runBot(lines);
-  assert.deepEqual(decisions.at(-1), { action: 'hold' }, 'late-entry cutoff is tied to the phase start, not first observed candle');
+  assert.deepEqual(decisions.at(-1), { action: 'hold' }, 'late-entry cutoff is tied to phase start, not first observed candle');
 });
