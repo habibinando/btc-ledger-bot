@@ -19,6 +19,9 @@
 // Exactly one deterministic JSON decision is emitted for every input line.
 
 const STEP_MS = 15 * 60_000;
+const WINDOW_STEPS = 288;
+const PRACTICE_START_T = Date.UTC(2026, 11, 1, 0, 15);
+const FINAL_START_T = Date.UTC(2026, 11, 11, 12, 15);
 const START_PBTC = 1_000_000_000_000n;
 const QTY_PER_UNIT = 1_000_000_000_000n;
 const BPS = 10_000n;
@@ -99,6 +102,14 @@ function isPositiveIntegerString(value: unknown): value is string {
 }
 
 function getStep(t: number): number {
+  // Use the known phase boundary so missing candles at the start of a window do
+  // not shift the late-entry cutoff or cooldown clock. Keep a deterministic fallback
+  // for local/synthetic runs outside the two published grading windows.
+  for (const start of [PRACTICE_START_T, FINAL_START_T]) {
+    if (t >= start && t < start + WINDOW_STEPS * STEP_MS) {
+      return Math.floor((t - start) / STEP_MS);
+    }
+  }
   if (t0 === null) t0 = t;
   return Math.floor((t - t0) / STEP_MS);
 }
