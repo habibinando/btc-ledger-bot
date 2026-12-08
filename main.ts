@@ -1,93 +1,256 @@
-// BTC Ledger bot: multi-candle trend following against BTC, with a drawdown guard.
+// BTC Ledger bot: serialized two-horizon trend following with an exact local ledger.
 //
-// How it decides, one candle line at a time:
-//   - Every price is a BigInt in pBTC; no float ever touches a price. A return over K
-//     candles is tested by cross-multiplication (close_now * 10000 against
-//     close_then * (10000 + bps)), so no division and no rounding decide anything.
-//   - It buys an asset it does not hold when the trend is up on two horizons at once:
-//     the close is up more than ENTRY_BPS over the last LONG_K candles AND up more
-//     than SHORT_MIN_BPS over the last SHORT_K candles. That two-horizon check is
-//     the whole edge over the baseline momentum bot, which flips on a single candle
-//     and pays the 0.3% fee 440 times.
-//   - It sells everything it holds of an asset when the short horizon turns down more
-//     than EXIT_BPS, or the long horizon turns flat-to-down. It never sells a part:
-//     a partial exit leaves a stub that keeps bleeding fees on the next flip.
-//   - It tracks its own BTC balance, quantities and pending orders exactly the way
-//     the ledger fills them (fill at the next candle's open, 0.3% fee), so it knows
-//     its total holdings E and its running peak. When E falls DD_BPS below its peak
-//     it sells every position at once: the score is final BTC times (1 - worst
-//     drawdown), so capping the drawdown is worth as much as the return itself.
-//   - It never buys after step 280 (the last two hours): a late buy fills once and
-//     is force-sold at the final close, paying the round-trip fee for one candle.
-//   - After selling an asset it waits COOLDOWN candles before buying it again, so a
-//     whipsaw cannot make it pay the round-trip fee twice in a row.
-//   - One decision per line, in lockstep; nothing on stderr; exits on stdin EOF.
+// The harness sends one asset candle at a time and requires the answer before the
+// next line. The engine fills every order from the previous step before the first
+// line of the new step, but the bot sees each asset's open only when that asset's
+// line arrives. A multi-position local ledger therefore cannot know all cross-asset
+// fills when answering the first line. This bot deliberately keeps at most one
+// position and one global pending order. It waits for that order's asset line before
+// making another decision, so its BTC balance, quantity and equity remain exact.
 //
-// Deterministic: no randomness, no clock, no network, no file reads. Two runs over
-// the same candles give byte-identical answers.
+// Strategy signals are unchanged from the original version:
+//   - Enter when close is up >1.50% over 32 candles AND >0.75% over 8 candles.
+//   - Exit when close is down >2.50% over 8 candles OR not up over 32 candles.
+//   - Spend 50% of equity on entry; sell 100% on exit.
+//   - A 4% global drawdown trips a permanent halt and liquidates the one position.
+//   - Do not open a new position at or after step 280.
+//
+// Prices and quantities use BigInt only. No randomness, clock, network or file reads.
+// Exactly one deterministic JSON decision is emitted for every input line.
 
 const STEP_MS = 15 * 60_000;
 const START_PBTC = 1_000_000_000_000n;
 const QTY_PER_UNIT = 1_000_000_000_000n;
 const BPS = 10_000n;
 
-// --- tuned constants (see STRATEGY.md) ---
-const LONG_K = 32; // long horizon, candles (8 hours)
-const SHORT_K = 8; // short horizon, candles (2 hours)
-const ENTRY_BPS = 150; // long-horizon rise needed to enter: +1.50%
-const SHORT_MIN_BPS = 75; // short-horizon rise needed to confirm the entry
-const EXIT_BPS = 250; // short-horizon fall that exits: -2.50%
-const BUY_PCT = 50; // percent of total holdings spent per entry
-const DD_BPS = 400; // equity drawdown guard: -4.00% from peak sells all
-const COOLDOWN = 8; // candles to wait before re-buying an asset just sold
-const LATE_STEP = 280; // no new buys at or after this step
+// --- strategy constants ---
+const LONG_K = 32;
+const SHORT_K = 8;
+const ENTRY_BPS = 150;
+const SHORT_MIN_BPS = 75;
+const EXIT_BPS = 250;
+const BUY_PCT = 50; // Valid engine order size: 20..100 inclusive.
+const DD_BPS = 400;
+const COOLDOWN = 8;
+const LATE_STEP = 280;
+const ASSETS = ['ETH', 'SOL', 'RAY'] as const;
+type Asset = (typeof ASSETS)[number];
 
 const HOLD = { action: 'hold' } as const;
+type Side = 'buy' | 'sell';
 
-/** One asset's view: close history, what it holds, the order waiting to fill. */
 interface AssetView {
   closes: bigint[];
-  qty: bigint;
-  pending: { side: 'buy' | 'sell'; amount: bigint; t: number } | null;
+  latestClose: bigint | null;
+  lastT: number | null;
   coolUntil: number;
 }
 
-const views = new Map<string, AssetView>();
+interface PendingOrder {
+  side: Side;
+  asset: Asset;
+  /** Buy: BTC spend. Sell: asset quantity requested by the engine at decision time. */
+  amount: bigint;
+  t: number;
+}
+
+const views = new Map<Asset, AssetView>(
+  ASSETS.map((asset) => [asset, { closes: [], latestClose: null, lastT: null, coolUntil: -1 }]),
+);
+
 let btc = START_PBTC;
+let positionAsset: Asset | null = null;
+let positionQty = 0n;
+let pending: PendingOrder | null = null;
 let peakE = START_PBTC;
+let halted = false;
 let t0: number | null = null;
+let lastGlobalT: number | null = null;
+const seenAtT = new Set<Asset>();
 
-/** floor(q * p / 10^12): the pBTC q units are worth at price p. */
-function value(q: bigint, p: bigint): bigint {
-  return (q * p) / QTY_PER_UNIT;
+function value(qty: bigint, price: bigint): bigint {
+  return (qty * price) / QTY_PER_UNIT;
 }
 
-function afterFee(x: bigint): bigint {
-  return (x * 9970n) / BPS;
+function afterFee(amount: bigint): bigint {
+  return (amount * 9970n) / BPS;
 }
 
-/** Total holdings E: BTC balance plus every position at its latest close. */
 function equity(): bigint {
-  let e = btc;
-  for (const v of views.values()) {
-    if (v.qty > 0n && v.closes.length > 0) e += value(v.qty, v.closes[v.closes.length - 1]);
-  }
-  return e;
+  if (positionAsset === null || positionQty === 0n) return btc;
+  const latest = views.get(positionAsset)?.latestClose;
+  return latest === null || latest === undefined ? btc : btc + value(positionQty, latest);
 }
 
-/** True when close_now is up more than `bps` basis points over close_then. */
 function upMoreThan(now: bigint, then: bigint, bps: number): boolean {
   return now * BPS > then * (BPS + BigInt(bps));
 }
 
-/** True when close_now is down more than `bps` basis points under close_then. */
 function downMoreThan(now: bigint, then: bigint, bps: number): boolean {
   return now * BPS < then * (BPS - BigInt(bps));
 }
 
-/** True when close_now is up at all over close_then. */
-function upAtAll(now: bigint, then: bigint): boolean {
-  return now > then;
+function isAsset(value: unknown): value is Asset {
+  return typeof value === 'string' && (ASSETS as readonly string[]).includes(value);
+}
+
+function isPositiveIntegerString(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9]{1,20}$/.test(value) && BigInt(value) > 0n;
+}
+
+function getStep(t: number): number {
+  if (t0 === null) t0 = t;
+  return Math.floor((t - t0) / STEP_MS);
+}
+
+/**
+ * Resolve the one pending order only when its asset's next-step candle is visible.
+ *
+ * On earlier asset lines in that same step we cannot know its fill open yet, so we
+ * must HOLD. If the next step has passed without that asset's candle, the engine
+ * rejected the order (no candle on the next step); clear it without changing the
+ * ledger. This mirrors the rule that a missing next-step candle does not fill.
+ */
+function settlePending(asset: Asset, t: number, open: bigint, step: number): 'settled' | 'waiting' | 'none' {
+  if (pending === null) return 'none';
+
+  const expectedT = pending.t + STEP_MS;
+  if (t < expectedT) return 'waiting';
+
+  if (t === expectedT) {
+    if (asset !== pending.asset) return 'waiting';
+
+    const order = pending;
+    pending = null;
+
+    if (order.side === 'buy') {
+      // The engine spends the requested BTC amount only if the exact quantity is >0.
+      if (order.amount <= 0n || order.amount > btc) return 'settled';
+      const bought = (afterFee(order.amount) * QTY_PER_UNIT) / open;
+      if (bought > 0n) {
+        btc -= order.amount;
+        // The single-position invariant is checked defensively. An impossible local
+        // state must fail closed instead of corrupting the mirrored ledger.
+        if (positionAsset === null && positionQty === 0n) {
+          positionAsset = order.asset;
+          positionQty = bought;
+        } else {
+          halted = true;
+        }
+      }
+    } else {
+      if (positionAsset !== order.asset || positionQty <= 0n) return 'settled';
+      const sold = order.amount < positionQty ? order.amount : positionQty;
+      if (sold > 0n) {
+        btc += afterFee(value(sold, open));
+        positionQty -= sold;
+        if (positionQty === 0n) {
+          positionAsset = null;
+          views.get(order.asset)!.coolUntil = step + COOLDOWN + 1;
+        }
+      }
+    }
+    return 'settled';
+  }
+
+  // The expected step has passed, and therefore the pending asset had no candle at
+  // that step. The house engine rejects rather than carrying the order forward.
+  pending = null;
+  return 'settled';
+}
+
+function parseCandle(line: string): { asset: Asset; t: number; open: bigint; close: bigint } | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const c = parsed as Record<string, unknown>;
+  if (!isAsset(c.asset)) return null;
+  if (!Number.isSafeInteger(c.t) || (c.t as number) <= 0) return null;
+  if (!isPositiveIntegerString(c.open) || !isPositiveIntegerString(c.close)) return null;
+  return { asset: c.asset, t: c.t as number, open: BigInt(c.open), close: BigInt(c.close) };
+}
+
+function decide(line: string): object {
+  const candle = parseCandle(line);
+  if (candle === null) return HOLD;
+
+  const { asset, t, open, close } = candle;
+  if (lastGlobalT !== null && t < lastGlobalT) return HOLD;
+  if (lastGlobalT === null || t > lastGlobalT) {
+    lastGlobalT = t;
+    seenAtT.clear();
+  }
+  if (seenAtT.has(asset)) return HOLD;
+  seenAtT.add(asset);
+
+  const view = views.get(asset)!;
+  if (view.lastT !== null && t <= view.lastT) return HOLD;
+  view.lastT = t;
+  view.latestClose = close;
+  view.closes.push(close);
+  if (view.closes.length > LONG_K + 1) view.closes.shift();
+
+  const step = getStep(t);
+  const settlement = settlePending(asset, t, open, step);
+
+  // An order can be pending across the earlier asset lines of its fill step. Until
+  // the matching asset line supplies its open, no other trade decision is safe.
+  if (settlement === 'waiting' || pending !== null) return HOLD;
+
+  // With one position, equity changes only when the held asset's close changes.
+  // Updating on every line is harmless on unrelated assets and matches the engine's
+  // as-of-line equity because the held asset remains marked at its latest close.
+  let e = equity();
+  if (e > peakE) peakE = e;
+  const inDrawdown = peakE > 0n && e * BPS < peakE * (BPS - BigInt(DD_BPS));
+  if (inDrawdown) halted = true;
+
+  if (positionAsset !== null && positionQty > 0n) {
+    // Other assets cannot change a single held position's valuation or trend.
+    if (asset !== positionAsset) return HOLD;
+
+    const n = view.closes.length;
+    let exit = halted || inDrawdown;
+    if (!exit && n > SHORT_K && downMoreThan(close, view.closes[n - 1 - SHORT_K], EXIT_BPS)) exit = true;
+    if (!exit && n > LONG_K && close <= view.closes[n - 1 - LONG_K]) exit = true;
+
+    if (exit) {
+      // Match the engine's exact sell amount for pct=100 at decision-time equity
+      // and latest close. The engine caps this at the whole position if larger.
+      const requested = (e * QTY_PER_UNIT) / close;
+      const amount = requested < positionQty ? requested : positionQty;
+      if (amount > 0n) {
+        pending = { side: 'sell', asset, amount, t };
+        return { action: 'sell', pct: 100 };
+      }
+    }
+    return HOLD;
+  }
+
+  // A drawdown stop is global and permanent. No asset can reopen after it fires.
+  if (halted || inDrawdown || step >= LATE_STEP) return HOLD;
+  if (step < view.coolUntil) return HOLD;
+
+  const n = view.closes.length;
+  if (n > LONG_K && n > SHORT_K) {
+    const longUp = upMoreThan(close, view.closes[n - 1 - LONG_K], ENTRY_BPS);
+    const shortUp = upMoreThan(close, view.closes[n - 1 - SHORT_K], SHORT_MIN_BPS);
+    if (longUp && shortUp) {
+      // No other order or position exists, so E is the exact available BTC equity.
+      e = equity();
+      const spend = (e * BigInt(BUY_PCT)) / 100n;
+      if (spend > 0n && spend <= btc) {
+        pending = { side: 'buy', asset, amount: spend, t };
+        return { action: 'buy', pct: BUY_PCT };
+      }
+    }
+  }
+
+  return HOLD;
 }
 
 async function* stdinLines(): AsyncGenerator<string> {
@@ -102,99 +265,16 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
-function decide(line: string): object {
-  let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
-  try {
-    c = JSON.parse(line);
-  } catch {
-    return HOLD;
-  }
-  if (c === null || typeof c !== 'object') return HOLD;
-  const { asset, t, open, close } = c;
-  if (
-    typeof asset !== 'string' ||
-    !Number.isSafeInteger(t) ||
-    typeof open !== 'string' ||
-    typeof close !== 'string' ||
-    !/^[0-9]{1,20}$/.test(open) ||
-    !/^[0-9]{1,20}$/.test(close)
-  ) {
-    return HOLD;
-  }
-  const tt = t as number;
-  if (t0 === null) t0 = tt;
-  const step = Math.floor((tt - t0) / STEP_MS);
-  const o = BigInt(open);
-  const k = BigInt(close);
-
-  let v = views.get(asset as string);
-  if (v === undefined) views.set(asset as string, (v = { closes: [], qty: 0n, pending: null, coolUntil: -1 }));
-
-  // The order decided on this asset's previous line filled at this candle's open
-  // only when this is the very next step; otherwise it was rejected (no_candle).
-  if (v.pending !== null) {
-    if (tt === v.pending.t + STEP_MS) {
-      if (v.pending.side === 'buy') {
-        const q = (afterFee(v.pending.amount) * QTY_PER_UNIT) / o;
-        if (q > 0n) {
-          btc -= v.pending.amount;
-          v.qty += q;
-        }
-      } else {
-        btc += afterFee(value(v.pending.amount, o));
-        v.qty -= v.pending.amount;
-      }
-    }
-    v.pending = null;
-  }
-  v.closes.push(k);
-  if (v.closes.length > LONG_K + 1) v.closes.shift();
-
-  // Update the equity peak with this line's closes in, then check the guard.
-  const e = equity();
-  if (e > peakE) peakE = e;
-  const inDrawdown = peakE > 0n && e * BPS < peakE * (BPS - BigInt(DD_BPS));
-
-  if (v.qty > 0n) {
-    // Holding: exit on reversal, on a dead long trend, or on the drawdown guard.
-    const n = v.closes.length;
-    let exit = inDrawdown;
-    if (!exit && n > SHORT_K && downMoreThan(k, v.closes[n - 1 - SHORT_K], EXIT_BPS)) exit = true;
-    if (!exit && n > LONG_K && !upAtAll(k, v.closes[n - 1 - LONG_K])) exit = true;
-    if (exit) {
-      v.pending = { side: 'sell', t: tt, amount: v.qty };
-      // A drawdown-guard exit is a regime alarm, not a routine flip: stay out
-      // far longer afterwards so the guard cannot whipsaw the bot in and out.
-      v.coolUntil = step + (inDrawdown ? 48 : COOLDOWN);
-      return { action: 'sell', pct: 100 };
-    }
-    return HOLD;
-  }
-
-  // Not holding: enter only on a two-horizon uptrend, in time, off cooldown.
-  if (v.pending !== null || step >= LATE_STEP || step < v.coolUntil) return HOLD;
-  const n = v.closes.length;
-  if (n > LONG_K && n > SHORT_K) {
-    const longUp = upMoreThan(k, v.closes[n - 1 - LONG_K], ENTRY_BPS);
-    const shortUp = upMoreThan(k, v.closes[n - 1 - SHORT_K], SHORT_MIN_BPS);
-    if (longUp && shortUp) {
-      // Spend is floor(E * BUY_PCT / 100), exactly as the ledger sizes a buy.
-      const spend = (equity() * BigInt(BUY_PCT)) / 100n;
-      const waiting = [...views.values()].reduce(
-        (s, w) => (w.pending !== null && w.pending.side === 'buy' ? s + w.pending.amount : s),
-        0n,
-      );
-      if (spend > 0n && spend <= btc - waiting) {
-        v.pending = { side: 'buy', t: tt, amount: spend };
-        return { action: 'buy', pct: BUY_PCT };
-      }
-    }
-  }
-  return HOLD;
-}
-
 for await (const line of stdinLines()) {
-  if (!process.stdout.write(`${JSON.stringify(decide(line))}\n`)) {
+  let decision: object;
+  try {
+    decision = decide(line);
+  } catch {
+    // Invalid data or an impossible internal state must produce a safe HOLD, not
+    // terminate the process and fail the entire grading run.
+    decision = HOLD;
+  }
+  if (!process.stdout.write(JSON.stringify(decision) + '\n')) {
     await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
   }
 }
