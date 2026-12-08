@@ -65,7 +65,7 @@ function buildDataset() {
 }
 
 function runBot(rows) {
-  const input = rows.map((row) => JSON.stringify(row)).join('\\n') + '\\n';
+  const input = rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
   const run = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--experimental-strip-types', 'main.ts'], {
     cwd: root,
     input,
@@ -75,7 +75,7 @@ function runBot(rows) {
   });
   assert.equal(run.status, 0, `bot exited ${run.status}: ${run.stderr}`);
   assert.equal(run.stderr, '', 'bot must not write diagnostics to stderr');
-  const lines = run.stdout.trimEnd().split('\\n');
+  const lines = run.stdout.trimEnd().split('\n');
   assert.equal(lines.length, rows.length, 'one response per input candle');
   return lines.map((line) => JSON.parse(line));
 }
